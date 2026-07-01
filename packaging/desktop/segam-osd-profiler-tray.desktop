@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Segam OSD Profiler Tray
+Comment=Lightweight tray agent for Segam OSD profiles
+Exec=/home/juzif/.local/bin/m32uc-color-mode-tray
+Icon=color-management
+Terminal=false
+Categories=Settings;Utility;
+StartupNotify=false
+
+
+

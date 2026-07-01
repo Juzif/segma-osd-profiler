@@ -1,0 +1,7 @@
+# Runtime dependencies are supplied by the OS package manager on Kubuntu/Linux:
+# - python3
+# - python3-pyqt6
+# - ddcutil
+# - ddcui optional advanced GUI
+# - i2c-tools
+# - kscreen-doctor from KDE/Plasma

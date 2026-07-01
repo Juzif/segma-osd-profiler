@@ -1,0 +1,652 @@
+#!/usr/bin/env python3
+"""Friendly profile-based controller for BLACKROG monitors.
+
+Backends:
+- ddcutil for monitor OSD/DDC controls
+- kscreen-doctor for KDE HDR/ICC color-management modes where supported
+"""
+
+import argparse
+import copy
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QIcon
+from PyQt6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+OFFICIAL_M32UC_ICM = os.path.expanduser("~/.local/share/icc/GIGABYTE-M32UC-official-221027.icm")
+CONFIG_DIR = Path.home() / ".config" / "m32uc-osd-profiles"
+CUSTOM_FILE = CONFIG_DIR / "custom-profiles.json"
+DEFAULT_FILE = CONFIG_DIR / "default-profiles.json"
+
+MONITORS = {
+    "gigabyte": {
+        "id": "gigabyte",
+        "label": "1 — Gigabyte M32UC main / DP-1",
+        "short": "Gigabyte M32UC",
+        "ddc_display": "1",
+        "kscreen_output": "DP-1",
+        "supports_kde_hdr": True,
+        "supports_icc": True,
+        "supports_sharpness": True,
+        "supports_color": True,
+        # M32UC DDC reality check on this unit: advertised Native/5000K values
+        # map incorrectly. These decimal values were verified with readback.
+        "color_presets": {
+            "6500K / D65 True Color": "5",
+            "7500K Cool": "6",
+            "9300K Very Cool / Punchy": "8",
+            "User 1": "11",
+        },
+        "color_readback": {
+            "05": "6500K / D65 True Color", "5": "6500K / D65 True Color",
+            "06": "7500K Cool", "6": "7500K Cool",
+            "08": "9300K Very Cool / Punchy", "8": "9300K Very Cool / Punchy",
+            "0b": "User 1", "b": "User 1", "11": "User 1",
+        },
+    },
+    "samsung": {
+        "id": "samsung",
+        "label": "2 — Samsung U32R59x secondary / DP-2",
+        "short": "Samsung U32R59x",
+        "ddc_display": "2",
+        "kscreen_output": "DP-2",
+        "supports_kde_hdr": False,
+        "supports_icc": False,
+        "supports_sharpness": False,
+        "supports_color": True,
+        # Samsung capabilities advertise 6500K/9300K/User, but probing this unit
+        # showed only Native and 6500K are reliable via DDC readback.
+        "color_presets": {
+            "Native / Wide Gamut": "2",
+            "6500K / D65 True Color": "5",
+        },
+        "color_readback": {
+            "02": "Native / Wide Gamut", "2": "Native / Wide Gamut",
+            "05": "6500K / D65 True Color", "5": "6500K / D65 True Color",
+        },
+    },
+}
+
+MODE_LABELS = {
+    "hdr": "HDR / EDID / Wide Gamut — Gigabyte only",
+    "sdr_icc": "SDR / Official Gigabyte ICM — Gigabyte only",
+    "sdr_srgb": "SDR / sRGB / accuracy",
+    "ddc_only": "Monitor OSD only / leave KDE mode unchanged",
+}
+
+FIXED_PROFILES = {
+    "gigabyte": {
+        "Official ICM / True Color SDR": {
+            "name": "Official ICM / True Color SDR", "mode": "sdr_icc",
+            "brightness": 80, "contrast": 50, "sharpness": 5,
+            "color": "6500K / D65 True Color",
+            "desc": "HDR off, official Gigabyte ICM active, D65/6500K, neutral contrast. Best default for accurate SDR color.",
+        },
+        "HDR Gaming / Video": {
+            "name": "HDR Gaming / Video", "mode": "hdr",
+            "brightness": 90, "contrast": 55, "sharpness": 6,
+            "color": "7500K Cool",
+            "desc": "HDR on, EDID/HDR metadata, WCG on, bright backlight and 7500K gaming-style color.",
+        },
+        "Super Bright Work": {
+            "name": "Super Bright Work", "mode": "hdr",
+            "brightness": 100, "contrast": 55, "sharpness": 5,
+            "color": "6500K / D65 True Color",
+            "desc": "Bright desktop mode for daylight. Comfortable and bright, not strict color-critical mode.",
+        },
+        "Super Color / Punchy": {
+            "name": "Super Color / Punchy", "mode": "hdr",
+            "brightness": 90, "contrast": 65, "sharpness": 6,
+            "color": "9300K Very Cool / Punchy",
+            "desc": "More vivid/cool/punchy. Less accurate than Official ICM / True Color SDR.",
+        },
+        "Night / Comfortable": {
+            "name": "Night / Comfortable", "mode": "sdr_srgb",
+            "brightness": 35, "contrast": 45, "sharpness": 5,
+            "color": "6500K / D65 True Color",
+            "desc": "Dim low-brightness comfort mode. M32UC 5000K DDC is unreliable, so this uses 6500K.",
+        },
+    },
+    "samsung": {
+        "Samsung True Color / 6500K": {
+            "name": "Samsung True Color / 6500K", "mode": "sdr_srgb",
+            "brightness": 90, "contrast": 70, "sharpness": 0,
+            "color": "6500K / D65 True Color",
+            "desc": "Good neutral SDR setup for the Samsung secondary monitor. No HDR/ICC; uses KDE sRGB accuracy and monitor 6500K.",
+        },
+        "Samsung Bright Work": {
+            "name": "Samsung Bright Work", "mode": "sdr_srgb",
+            "brightness": 100, "contrast": 75, "sharpness": 0,
+            "color": "6500K / D65 True Color",
+            "desc": "Bright secondary-screen desktop mode.",
+        },
+        "Samsung Native / Punchy": {
+            "name": "Samsung Native / Punchy", "mode": "sdr_srgb",
+            "brightness": 100, "contrast": 80, "sharpness": 0,
+            "color": "Native / Wide Gamut",
+            "desc": "More vivid secondary-screen look using the monitor's native color preset. Less accurate than 6500K.",
+        },
+        "Samsung Comfortable Dim": {
+            "name": "Samsung Comfortable Dim", "mode": "sdr_srgb",
+            "brightness": 45, "contrast": 60, "sharpness": 0,
+            "color": "6500K / D65 True Color",
+            "desc": "Dimmer secondary-screen mode for evening/low-light work.",
+        },
+    },
+}
+
+
+def run(cmd):
+    return subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+
+
+def check(cmd, label):
+    p = run(cmd)
+    if p.returncode != 0:
+        raise RuntimeError(f"{label} failed:\n$ {' '.join(cmd)}\n\n{p.stdout}")
+    return p.stdout
+
+
+def ddc_get(monitor_id, *codes):
+    d = MONITORS[monitor_id]["ddc_display"]
+    return check(["ddcutil", "--display", d, "getvcp", *codes], "ddcutil getvcp")
+
+
+def ddc_set(monitor_id, code, value):
+    d = MONITORS[monitor_id]["ddc_display"]
+    # Both monitors can apply writes while ddcutil's built-in verification is flaky.
+    return check(["ddcutil", "--display", d, "--noverify", "setvcp", code, str(value)], f"ddcutil setvcp {code}")
+
+
+def apply_kde_mode(monitor_id, mode):
+    mon = MONITORS[monitor_id]
+    out = mon["kscreen_output"]
+    if mode == "ddc_only":
+        return ""
+    if monitor_id == "gigabyte" and mode == "hdr":
+        return check([
+            "kscreen-doctor",
+            f"output.{out}.iccprofile.", f"output.{out}.colorProfileSource.EDID",
+            f"output.{out}.hdr.enable", f"output.{out}.wcg.enable",
+            f"output.{out}.colorPowerTradeoff.preferAccuracy",
+            f"output.{out}.sdrGamut.0", f"output.{out}.sdr-brightness.400",
+            f"output.{out}.maxBrightnessOverride.465",
+        ], "KDE HDR mode")
+    if monitor_id == "gigabyte" and mode == "sdr_icc":
+        if not os.path.exists(OFFICIAL_M32UC_ICM):
+            raise RuntimeError(f"Official ICM profile is missing: {OFFICIAL_M32UC_ICM}")
+        return check([
+            "kscreen-doctor",
+            f"output.{out}.hdr.disable", f"output.{out}.wcg.disable",
+            f"output.{out}.iccprofile.{OFFICIAL_M32UC_ICM}",
+            f"output.{out}.colorProfileSource.ICC",
+            f"output.{out}.colorPowerTradeoff.preferAccuracy",
+        ], "KDE SDR/ICC mode")
+    # Generic SDR/sRGB accuracy. Safe for Samsung; also used for Gigabyte comfort mode.
+    return check([
+        "kscreen-doctor",
+        f"output.{out}.hdr.disable", f"output.{out}.wcg.disable",
+        f"output.{out}.iccprofile.", f"output.{out}.colorProfileSource.sRGB",
+        f"output.{out}.colorPowerTradeoff.preferAccuracy",
+    ], "KDE SDR/sRGB mode")
+
+
+def allowed_modes(monitor_id):
+    if monitor_id == "gigabyte":
+        return ["hdr", "sdr_icc", "sdr_srgb", "ddc_only"]
+    return ["sdr_srgb", "ddc_only"]
+
+
+def normalize_profile(monitor_id, profile):
+    mon = MONITORS[monitor_id]
+    p = copy.deepcopy(profile)
+    p["monitor"] = monitor_id
+    p["brightness"] = int(max(0, min(100, p.get("brightness", 80))))
+    p["contrast"] = int(max(0, min(100, p.get("contrast", 50))))
+    p["sharpness"] = int(max(0, min(10, p.get("sharpness", 5)))) if mon["supports_sharpness"] else 0
+    if p.get("color") not in mon["color_presets"]:
+        p["color"] = next(iter(mon["color_presets"]))
+    if p.get("mode") not in allowed_modes(monitor_id):
+        p["mode"] = allowed_modes(monitor_id)[0]
+    p["name"] = str(p.get("name") or "Custom Profile")
+    p["desc"] = str(p.get("desc") or "")
+    return p
+
+
+def apply_profile(monitor_id, profile):
+    mon = MONITORS[monitor_id]
+    p = normalize_profile(monitor_id, profile)
+    apply_kde_mode(monitor_id, p["mode"])
+    time.sleep(0.8)
+    if mon["supports_color"]:
+        ddc_set(monitor_id, "14", mon["color_presets"][p["color"]])
+        time.sleep(0.2)
+    ddc_set(monitor_id, "10", p["brightness"])
+    time.sleep(0.15)
+    ddc_set(monitor_id, "12", p["contrast"])
+    time.sleep(0.15)
+    if mon["supports_sharpness"]:
+        ddc_set(monitor_id, "87", p["sharpness"])
+    return p
+
+
+def parse_current_values(monitor_id, text):
+    mon = MONITORS[monitor_id]
+    vals = {}
+    for key, code in [("brightness", "10"), ("contrast", "12"), ("sharpness", "87")]:
+        m = re.search(rf"VCP code 0x{code.lower()}.*?current value =\s*(\d+)", text, re.I)
+        if m:
+            vals[key] = int(m.group(1))
+    m = re.search(r"VCP code 0x14.*?\(.*?0x([0-9a-fA-F]+).*?\)", text)
+    if not m:
+        m = re.search(r"sl=0x([0-9a-fA-F]+)", text)
+    if m:
+        vals["color"] = mon["color_readback"].get(m.group(1).lower(), next(iter(mon["color_presets"])))
+    return vals
+
+
+def current_kde_mode(monitor_id):
+    mon = MONITORS[monitor_id]
+    out = check(["kscreen-doctor", "-o"], "kscreen-doctor -o")
+    out = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    marker = f"Output: {'1' if monitor_id == 'gigabyte' else '2'}"
+    block = out.split(marker, 1)[-1]
+    block = block.split("Output:", 1)[0]
+    hdr = re.search(r"\tHDR: ([^\n]+)", block)
+    source = re.search(r"\tColor profile source: ([^\n]+)", block)
+    if mon["supports_kde_hdr"] and hdr and hdr.group(1).strip() == "enabled":
+        return "hdr"
+    if mon["supports_icc"] and source and source.group(1).strip() == "ICC":
+        return "sdr_icc"
+    return "sdr_srgb"
+
+
+def read_current_profile_snapshot(monitor_id, name="Current monitor state"):
+    codes = ["10", "12", "14"] + (["87"] if MONITORS[monitor_id]["supports_sharpness"] else [])
+    vals = parse_current_values(monitor_id, ddc_get(monitor_id, *codes))
+    return normalize_profile(monitor_id, {
+        "name": name,
+        "mode": current_kde_mode(monitor_id),
+        "brightness": vals.get("brightness", 80),
+        "contrast": vals.get("contrast", 50),
+        "sharpness": vals.get("sharpness", 0),
+        "color": vals.get("color", next(iter(MONITORS[monitor_id]["color_presets"]))),
+        "desc": "Snapshot captured from current monitor/KDE state.",
+    })
+
+
+def load_custom_profiles():
+    if not CUSTOM_FILE.exists():
+        return {}
+    try:
+        data = json.loads(CUSTOM_FILE.read_text())
+        if not isinstance(data, dict):
+            return {}
+        out = {}
+        for mon_id in MONITORS:
+            out[mon_id] = {}
+            src = data.get(mon_id, {}) if isinstance(data.get(mon_id, {}), dict) else {}
+            for name, prof in src.items():
+                if isinstance(prof, dict):
+                    out[mon_id][name] = normalize_profile(mon_id, prof)
+        return out
+    except Exception:
+        return {}
+
+
+def save_custom_profiles(profiles):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    clean = {mon: {name: normalize_profile(mon, prof) for name, prof in profiles.get(mon, {}).items()} for mon in MONITORS}
+    CUSTOM_FILE.write_text(json.dumps(clean, indent=2, sort_keys=True) + "\n")
+
+
+def builtin_default_profiles():
+    return {
+        "gigabyte": normalize_profile("gigabyte", FIXED_PROFILES["gigabyte"]["Official ICM / True Color SDR"]),
+        "samsung": normalize_profile("samsung", FIXED_PROFILES["samsung"]["Samsung True Color / 6500K"]),
+    }
+
+
+def load_default_profiles():
+    defaults = builtin_default_profiles()
+    if DEFAULT_FILE.exists():
+        try:
+            data = json.loads(DEFAULT_FILE.read_text())
+            if isinstance(data, dict):
+                for mon_id in MONITORS:
+                    if isinstance(data.get(mon_id), dict):
+                        defaults[mon_id] = normalize_profile(mon_id, data[mon_id])
+        except Exception:
+            pass
+    return defaults
+
+
+def save_default_profile(monitor_id, profile):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    defaults = load_default_profiles()
+    defaults[monitor_id] = normalize_profile(monitor_id, profile)
+    DEFAULT_FILE.write_text(json.dumps(defaults, indent=2, sort_keys=True) + "\n")
+    return defaults[monitor_id]
+
+
+def apply_default_profiles():
+    defaults = load_default_profiles()
+    applied = {}
+    for mon_id in MONITORS:
+        applied[mon_id] = apply_profile(mon_id, defaults[mon_id])
+    return applied
+
+
+def list_profiles_payload():
+    custom = load_custom_profiles()
+    defaults = load_default_profiles()
+    payload = {"monitors": MONITORS, "defaults": defaults, "profiles": {}}
+    for mon_id in MONITORS:
+        payload["profiles"][mon_id] = {
+            "fixed": {name: normalize_profile(mon_id, prof) for name, prof in FIXED_PROFILES[mon_id].items()},
+            "custom": custom.get(mon_id, {}),
+        }
+    return payload
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Segam OSD Profiler")
+        self.setWindowIcon(QIcon.fromTheme("video-display"))
+        self.custom_profiles = load_custom_profiles()
+        self.default_profiles = load_default_profiles()
+        for mon in MONITORS:
+            self.custom_profiles.setdefault(mon, {})
+        self.revert_snapshot = None
+
+        root = QWidget(); self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        intro = QLabel("Choose a monitor at the top. Fixed profile buttons apply known presets immediately. Manual controls do not auto-apply; use Apply Preview / Revert / Save Custom Profile.")
+        intro.setWordWrap(True); layout.addWidget(intro)
+
+        monitor_row = QHBoxLayout()
+        monitor_row.addWidget(QLabel("Target monitor:"))
+        self.monitor_combo = QComboBox()
+        for mon_id, mon in MONITORS.items():
+            self.monitor_combo.addItem(mon["label"], mon_id)
+        self.monitor_combo.currentIndexChanged.connect(self.monitor_changed)
+        monitor_row.addWidget(self.monitor_combo, 1)
+        layout.addLayout(monitor_row)
+
+        self.fixed_box = QGroupBox("Fixed standard profiles")
+        self.fixed_grid = QGridLayout(self.fixed_box)
+        layout.addWidget(self.fixed_box)
+
+        edit_box = QGroupBox("Editable custom profile workspace")
+        form = QFormLayout(edit_box)
+        self.base_combo = QComboBox()
+        load_base = QPushButton("Load selected profile into editor")
+        load_base.clicked.connect(self.load_selected_into_editor)
+        base_row = QWidget(); base_layout = QHBoxLayout(base_row); base_layout.setContentsMargins(0,0,0,0)
+        base_layout.addWidget(self.base_combo); base_layout.addWidget(load_base)
+        form.addRow("Profile loader", base_row)
+        self.name_edit = QLineEdit(); form.addRow("Custom name", self.name_edit)
+        self.mode_combo = QComboBox(); form.addRow("KDE color mode", self.mode_combo)
+        self.brightness = self.make_slider_spin(0, 100)
+        self.contrast = self.make_slider_spin(0, 100)
+        self.sharpness = self.make_slider_spin(0, 10)
+        self.color_combo = QComboBox()
+        form.addRow("Brightness", self.brightness["widget"])
+        form.addRow("Contrast", self.contrast["widget"])
+        self.sharpness_label = QLabel("Sharpness")
+        form.addRow(self.sharpness_label, self.sharpness["widget"])
+        form.addRow("Color preset", self.color_combo)
+        layout.addWidget(edit_box)
+
+        actions = QHBoxLayout()
+        for text, cb in [
+            ("Apply Preview", self.apply_editor_preview),
+            ("Revert Preview", self.revert_preview),
+            ("Save Custom Profile", self.save_editor_profile),
+            ("Set Editor as Login Default", self.set_editor_as_default),
+            ("Delete Selected Custom", self.delete_selected_custom),
+            ("Refresh From Monitor", self.refresh_from_monitor),
+        ]:
+            b = QPushButton(text); b.clicked.connect(cb); actions.addWidget(b)
+        layout.addLayout(actions)
+
+        utilities = QHBoxLayout()
+        open_kde = QPushButton("Open KDE Display Settings"); open_kde.clicked.connect(lambda: subprocess.Popen(["kioclient6", "exec", "kcm_kscreen.desktop"]))
+        open_ddcui = QPushButton("Open Advanced ddcui"); open_ddcui.clicked.connect(lambda: subprocess.Popen(["ddcui"]))
+        utilities.addWidget(open_kde); utilities.addWidget(open_ddcui); layout.addLayout(utilities)
+
+        self.status = QLabel(""); self.status.setWordWrap(True); layout.addWidget(self.status)
+        self.resize(900, 660)
+        self.rebuild_for_monitor()
+
+    def current_monitor(self):
+        return self.monitor_combo.currentData() or "gigabyte"
+
+    def make_slider_spin(self, low, high):
+        wrapper = QWidget(); h = QHBoxLayout(wrapper); h.setContentsMargins(0,0,0,0)
+        slider = QSlider(Qt.Orientation.Horizontal); slider.setRange(low, high)
+        spin = QSpinBox(); spin.setRange(low, high)
+        slider.valueChanged.connect(spin.setValue); spin.valueChanged.connect(slider.setValue)
+        h.addWidget(slider); h.addWidget(spin)
+        return {"widget": wrapper, "slider": slider, "spin": spin}
+
+    def set_control_value(self, control, value):
+        control["slider"].setValue(int(value)); control["spin"].setValue(int(value))
+
+    def get_control_value(self, control):
+        return int(control["spin"].value())
+
+    def clear_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+    def rebuild_for_monitor(self):
+        mon_id = self.current_monitor(); mon = MONITORS[mon_id]
+        self.clear_layout(self.fixed_grid)
+        for idx, (name, profile) in enumerate(FIXED_PROFILES[mon_id].items()):
+            btn = QPushButton(name); btn.setToolTip(profile["desc"])
+            btn.clicked.connect(lambda checked=False, p=copy.deepcopy(profile), m=mon_id: self.apply_fixed_profile(m, p))
+            self.fixed_grid.addWidget(btn, idx // 2, idx % 2)
+        self.mode_combo.clear()
+        for key in allowed_modes(mon_id):
+            self.mode_combo.addItem(MODE_LABELS[key], key)
+        self.color_combo.clear(); self.color_combo.addItems(mon["color_presets"].keys())
+        self.sharpness["widget"].setEnabled(mon["supports_sharpness"])
+        self.sharpness_label.setEnabled(mon["supports_sharpness"])
+        self.populate_base_combo()
+        first = next(iter(FIXED_PROFILES[mon_id].values()))
+        self.load_profile_to_editor(first, rename_custom=True)
+
+    def monitor_changed(self):
+        self.revert_snapshot = None
+        self.rebuild_for_monitor()
+
+    def populate_base_combo(self):
+        mon_id = self.current_monitor()
+        self.base_combo.clear()
+        for name in FIXED_PROFILES[mon_id]:
+            self.base_combo.addItem(f"Fixed: {name}", ("fixed", name))
+        for name in sorted(self.custom_profiles.get(mon_id, {})):
+            self.base_combo.addItem(f"Custom: {name}", ("custom", name))
+
+    def load_profile_to_editor(self, profile, rename_custom=False):
+        mon_id = self.current_monitor()
+        p = normalize_profile(mon_id, profile)
+        if rename_custom and not p["name"].startswith("Custom - "):
+            p["name"] = "Custom - " + p["name"]
+        self.name_edit.setText(p["name"])
+        idx = self.mode_combo.findData(p["mode"]); self.mode_combo.setCurrentIndex(max(0, idx))
+        self.set_control_value(self.brightness, p["brightness"])
+        self.set_control_value(self.contrast, p["contrast"])
+        self.set_control_value(self.sharpness, p["sharpness"])
+        self.color_combo.setCurrentText(p["color"])
+        default_name = self.default_profiles.get(mon_id, {}).get("name", "unknown")
+        self.status.setText(
+            f"Loaded into editor only for {MONITORS[mon_id]['short']}: {p['name']}. Nothing was applied yet.\n"
+            f"Current login default for this monitor: {default_name}"
+        )
+
+    def load_selected_into_editor(self):
+        mon_id = self.current_monitor()
+        kind, name = self.base_combo.currentData()
+        src = FIXED_PROFILES[mon_id][name] if kind == "fixed" else self.custom_profiles[mon_id][name]
+        self.load_profile_to_editor(src, rename_custom=(kind == "fixed"))
+
+    def profile_from_editor(self):
+        mon_id = self.current_monitor()
+        return normalize_profile(mon_id, {
+            "name": self.name_edit.text().strip() or "Custom Profile",
+            "mode": self.mode_combo.currentData(),
+            "brightness": self.get_control_value(self.brightness),
+            "contrast": self.get_control_value(self.contrast),
+            "sharpness": self.get_control_value(self.sharpness),
+            "color": self.color_combo.currentText(),
+            "desc": f"Custom profile for {MONITORS[mon_id]['short']}",
+        })
+
+    def apply_fixed_profile(self, mon_id, profile):
+        try:
+            self.revert_snapshot = read_current_profile_snapshot(mon_id, "Before fixed profile preview")
+            applied = apply_profile(mon_id, profile)
+            self.status.setText(f"Applied fixed profile to {MONITORS[mon_id]['short']}: {applied['name']}\n{applied['desc']}")
+            self.load_profile_to_editor(applied, rename_custom=True)
+        except Exception as e:
+            QMessageBox.critical(self, "Failed to apply fixed profile", str(e))
+
+    def apply_editor_preview(self):
+        mon_id = self.current_monitor()
+        try:
+            self.revert_snapshot = read_current_profile_snapshot(mon_id, "Before custom preview")
+            p = self.profile_from_editor()
+            apply_profile(mon_id, p)
+            self.status.setText(f"Applied preview to {MONITORS[mon_id]['short']}: {p['name']}\nIf you like it, Save Custom Profile. If not, Revert Preview.")
+        except Exception as e:
+            QMessageBox.critical(self, "Failed to apply preview", str(e))
+
+    def revert_preview(self):
+        if not self.revert_snapshot:
+            QMessageBox.information(self, "Nothing to revert", "No preview snapshot has been captured yet.")
+            return
+        mon_id = self.revert_snapshot["monitor"]
+        try:
+            apply_profile(mon_id, self.revert_snapshot)
+            self.status.setText(f"Reverted {MONITORS[mon_id]['short']} to previous state.")
+            if mon_id == self.current_monitor():
+                self.load_profile_to_editor(self.revert_snapshot, rename_custom=True)
+        except Exception as e:
+            QMessageBox.critical(self, "Failed to revert", str(e))
+
+    def save_editor_profile(self):
+        mon_id = self.current_monitor(); p = self.profile_from_editor()
+        if p["name"] in FIXED_PROFILES[mon_id]:
+            QMessageBox.warning(self, "Fixed profile protected", "That name belongs to a fixed profile. Choose a custom name.")
+            return
+        self.custom_profiles.setdefault(mon_id, {})[p["name"]] = p
+        save_custom_profiles(self.custom_profiles)
+        self.populate_base_combo()
+        self.status.setText(f"Saved custom profile for {MONITORS[mon_id]['short']}: {p['name']}\nSaved at: {CUSTOM_FILE}")
+
+    def set_editor_as_default(self):
+        mon_id = self.current_monitor()
+        p = self.profile_from_editor()
+        saved = save_default_profile(mon_id, p)
+        self.default_profiles = load_default_profiles()
+        self.status.setText(
+            f"Set login default for {MONITORS[mon_id]['short']}: {saved['name']}\n"
+            f"This will be applied automatically at KDE login before the tray starts.\nSaved at: {DEFAULT_FILE}"
+        )
+
+    def delete_selected_custom(self):
+        mon_id = self.current_monitor(); data = self.base_combo.currentData()
+        if not data or data[0] != "custom":
+            QMessageBox.information(self, "Select a custom profile", "Use the dropdown to select a Custom profile first.")
+            return
+        name = data[1]
+        self.custom_profiles.get(mon_id, {}).pop(name, None)
+        save_custom_profiles(self.custom_profiles)
+        self.populate_base_combo()
+        self.status.setText(f"Deleted custom profile for {MONITORS[mon_id]['short']}: {name}")
+
+    def refresh_from_monitor(self):
+        mon_id = self.current_monitor()
+        try:
+            snap = read_current_profile_snapshot(mon_id, f"Custom - Current {MONITORS[mon_id]['short']} State")
+            self.load_profile_to_editor(snap, rename_custom=False)
+        except Exception as e:
+            QMessageBox.critical(self, "Refresh failed", str(e))
+
+
+def cli_main(argv):
+    parser = argparse.ArgumentParser(description="Segam OSD Profiler controller")
+    parser.add_argument("--monitor", choices=MONITORS.keys(), default="gigabyte")
+    parser.add_argument("--apply-fixed", help="Apply a fixed profile and exit")
+    parser.add_argument("--apply-custom", help="Apply a custom profile and exit")
+    parser.add_argument("--current", action="store_true", help="Print current profile snapshot and exit")
+    parser.add_argument("--defaults", action="store_true", help="Print saved login defaults and exit")
+    parser.add_argument("--apply-defaults", action="store_true", help="Apply saved login defaults for all monitors and exit")
+    parser.add_argument("--list-fixed", action="store_true", help="List fixed profiles for selected monitor")
+    parser.add_argument("--list-profiles-json", action="store_true", help="List all fixed/custom/default profiles as JSON")
+    args = parser.parse_args(argv)
+    if args.list_fixed:
+        print("\n".join(FIXED_PROFILES[args.monitor]))
+        return 0
+    if args.list_profiles_json:
+        print(json.dumps(list_profiles_payload(), indent=2))
+        return 0
+    if args.defaults:
+        print(json.dumps(load_default_profiles(), indent=2))
+        return 0
+    if args.apply_defaults:
+        print(json.dumps(apply_default_profiles(), indent=2))
+        return 0
+    if args.current:
+        print(json.dumps(read_current_profile_snapshot(args.monitor), indent=2))
+        return 0
+    if args.apply_fixed:
+        if args.apply_fixed not in FIXED_PROFILES[args.monitor]:
+            raise SystemExit(f"Unknown fixed profile for {args.monitor}: {args.apply_fixed}")
+        print(json.dumps(apply_profile(args.monitor, FIXED_PROFILES[args.monitor][args.apply_fixed]), indent=2))
+        return 0
+    if args.apply_custom:
+        custom = load_custom_profiles().get(args.monitor, {})
+        if args.apply_custom not in custom:
+            raise SystemExit(f"Unknown custom profile for {args.monitor}: {args.apply_custom}")
+        print(json.dumps(apply_profile(args.monitor, custom[args.apply_custom]), indent=2))
+        return 0
+    app = QApplication(sys.argv)
+    w = MainWindow(); w.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(cli_main(sys.argv[1:]))
+
+
+
+
