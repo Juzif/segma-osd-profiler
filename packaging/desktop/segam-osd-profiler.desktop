@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Segam OSD Profiler
-Comment=Segam OSD profile manager for Gigabyte M32UC and Samsung U32R59x
-Exec=/home/juzif/.local/bin/m32uc-osd-profiles
+Comment=Segam OSD profile manager for LG UltraGear+ and Gigabyte M32UC
+Exec="@BIN_DIR@/m32uc-osd-profiles"
 Icon=video-display
 Terminal=false
-Categories=Settings;HardwareSettings;Utility;
+Categories=Settings;HardwareSettings;
 StartupNotify=true
 
 

@@ -1,7 +1,8 @@
 __pycache__/
 *.pyc
 .cache/
-dist/
+dist/*
+!dist/segam-osd-profiler.tar.gz
 .env
 *.token
 *.secret

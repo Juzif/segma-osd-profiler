@@ -1,22 +1,22 @@
 {
-  "gigabyte": {
-    "brightness": 80,
-    "color": "6500K / D65 True Color",
-    "contrast": 50,
-    "desc": "HDR off, official Gigabyte ICM active, D65/6500K, neutral contrast. Best default for accurate SDR color.",
-    "mode": "sdr_icc",
-    "monitor": "gigabyte",
-    "name": "Official ICM / True Color SDR",
-    "sharpness": 5
-  },
-  "samsung": {
+  "lg": {
     "brightness": 90,
-    "color": "6500K / D65 True Color",
+    "color": "4000K Warm",
     "contrast": 70,
-    "desc": "Good neutral SDR setup for the Samsung secondary monitor. No HDR/ICC; uses KDE sRGB accuracy and monitor 6500K.",
-    "mode": "sdr_srgb",
-    "monitor": "samsung",
-    "name": "Samsung True Color / 6500K",
+    "desc": "Matches the verified current LG state: HDR/WCG, warm 4000K OSD preset, brightness 90 and contrast 70.",
+    "mode": "hdr",
+    "monitor": "lg",
+    "name": "LG Current HDR / Warm",
     "sharpness": 0
+  },
+  "gigabyte": {
+    "brightness": 100,
+    "color": "9300K Very Cool / Punchy",
+    "contrast": 80,
+    "desc": "Matches the verified current Gigabyte state: SDR/sRGB, brightness 100, contrast 80, sharpness 6 and 9300K.",
+    "mode": "sdr_srgb",
+    "monitor": "gigabyte",
+    "name": "Gigabyte Current SDR / Punchy",
+    "sharpness": 6
   }
 }

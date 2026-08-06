@@ -2,7 +2,7 @@
 Type=Application
 Name=Segam OSD Profiler Tray
 Comment=Apply saved Segam OSD defaults at login, then start tray controls
-Exec=/home/juzif/.local/bin/blackrog-monitor-autostart
+Exec="@BIN_DIR@/blackrog-monitor-autostart"
 Icon=color-management
 Terminal=false
 X-KDE-autostart-after=panel

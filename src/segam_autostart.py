@@ -21,8 +21,8 @@ mkdir -p "$LOGDIR"
     printf 'Apply defaults exit code: %s\n' "$rc"
 
     printf '\n--- Final snapshots ---\n'
+    "$APP" --monitor lg --current || true
     "$APP" --monitor gigabyte --current || true
-    "$APP" --monitor samsung --current || true
   else
     printf 'ERROR: profile app is not executable: %s\n' "$APP"
   fi

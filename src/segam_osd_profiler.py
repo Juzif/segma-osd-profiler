@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -42,16 +43,45 @@ CUSTOM_FILE = CONFIG_DIR / "custom-profiles.json"
 DEFAULT_FILE = CONFIG_DIR / "default-profiles.json"
 
 MONITORS = {
+    "lg": {
+        "id": "lg",
+        "label": "LG UltraGear+ 45GX950A-B / auto-detected",
+        "short": "LG UltraGear+ 45GX950A-B",
+        "manufacturer": "GSM",
+        "model": "LG ULTRAGEAR+",
+        "supports_kde_hdr": True,
+        "supports_icc": False,
+        "supports_sharpness": False,
+        "supports_color": True,
+        "hdr_sdr_brightness": 400,
+        "hdr_max_brightness": 465,
+        # The live LG reports 4000K (0x03), even though its capabilities string
+        # only advertises 6500K, 9300K and User 1. Readback confirms 0x03.
+        "color_presets": {
+            "4000K Warm": "3",
+            "6500K / D65 True Color": "5",
+            "9300K Very Cool / Punchy": "8",
+            "User 1": "11",
+        },
+        "color_readback": {
+            "03": "4000K Warm", "3": "4000K Warm",
+            "05": "6500K / D65 True Color", "5": "6500K / D65 True Color",
+            "08": "9300K Very Cool / Punchy", "8": "9300K Very Cool / Punchy",
+            "0b": "User 1", "b": "User 1", "11": "User 1",
+        },
+    },
     "gigabyte": {
         "id": "gigabyte",
-        "label": "1 — Gigabyte M32UC main / DP-1",
+        "label": "Gigabyte M32UC / auto-detected",
         "short": "Gigabyte M32UC",
-        "ddc_display": "1",
-        "kscreen_output": "DP-1",
+        "manufacturer": "GBT",
+        "model": "M32UC",
         "supports_kde_hdr": True,
         "supports_icc": True,
         "supports_sharpness": True,
         "supports_color": True,
+        "hdr_sdr_brightness": 400,
+        "hdr_max_brightness": 465,
         # M32UC DDC reality check on this unit: advertised Native/5000K values
         # map incorrectly. These decimal values were verified with readback.
         "color_presets": {
@@ -67,38 +97,55 @@ MONITORS = {
             "0b": "User 1", "b": "User 1", "11": "User 1",
         },
     },
-    "samsung": {
-        "id": "samsung",
-        "label": "2 — Samsung U32R59x secondary / DP-2",
-        "short": "Samsung U32R59x",
-        "ddc_display": "2",
-        "kscreen_output": "DP-2",
-        "supports_kde_hdr": False,
-        "supports_icc": False,
-        "supports_sharpness": False,
-        "supports_color": True,
-        # Samsung capabilities advertise 6500K/9300K/User, but probing this unit
-        # showed only Native and 6500K are reliable via DDC readback.
-        "color_presets": {
-            "Native / Wide Gamut": "2",
-            "6500K / D65 True Color": "5",
-        },
-        "color_readback": {
-            "02": "Native / Wide Gamut", "2": "Native / Wide Gamut",
-            "05": "6500K / D65 True Color", "5": "6500K / D65 True Color",
-        },
-    },
 }
 
 MODE_LABELS = {
-    "hdr": "HDR / EDID / Wide Gamut — Gigabyte only",
+    "hdr": "HDR / EDID / Wide Gamut",
     "sdr_icc": "SDR / Official Gigabyte ICM — Gigabyte only",
     "sdr_srgb": "SDR / sRGB / accuracy",
     "ddc_only": "Monitor OSD only / leave KDE mode unchanged",
 }
 
 FIXED_PROFILES = {
+    "lg": {
+        "LG Current HDR / Warm": {
+            "name": "LG Current HDR / Warm", "mode": "hdr",
+            "brightness": 90, "contrast": 70, "sharpness": 0,
+            "color": "4000K Warm",
+            "desc": "Matches the verified current LG state: HDR/WCG, warm 4000K OSD preset, brightness 90 and contrast 70.",
+        },
+        "LG HDR / True Color": {
+            "name": "LG HDR / True Color", "mode": "hdr",
+            "brightness": 90, "contrast": 70, "sharpness": 0,
+            "color": "6500K / D65 True Color",
+            "desc": "HDR/WCG with the LG at neutral D65/6500K for balanced gaming and video.",
+        },
+        "LG SDR / True Color": {
+            "name": "LG SDR / True Color", "mode": "sdr_srgb",
+            "brightness": 80, "contrast": 70, "sharpness": 0,
+            "color": "6500K / D65 True Color",
+            "desc": "HDR off, KDE sRGB accuracy and LG D65/6500K for ordinary SDR desktop work.",
+        },
+        "LG Vivid / Cool": {
+            "name": "LG Vivid / Cool", "mode": "hdr",
+            "brightness": 90, "contrast": 75, "sharpness": 0,
+            "color": "9300K Very Cool / Punchy",
+            "desc": "Cooler, more vivid HDR presentation. Less color-accurate than the D65 profile.",
+        },
+        "LG Night / Comfortable": {
+            "name": "LG Night / Comfortable", "mode": "sdr_srgb",
+            "brightness": 35, "contrast": 60, "sharpness": 0,
+            "color": "4000K Warm",
+            "desc": "Warm, dim SDR profile for evening and low-light use.",
+        },
+    },
     "gigabyte": {
+        "Gigabyte Current SDR / Punchy": {
+            "name": "Gigabyte Current SDR / Punchy", "mode": "sdr_srgb",
+            "brightness": 100, "contrast": 80, "sharpness": 6,
+            "color": "9300K Very Cool / Punchy",
+            "desc": "Matches the verified current Gigabyte state: SDR/sRGB, brightness 100, contrast 80, sharpness 6 and 9300K.",
+        },
         "Official ICM / True Color SDR": {
             "name": "Official ICM / True Color SDR", "mode": "sdr_icc",
             "brightness": 80, "contrast": 50, "sharpness": 5,
@@ -130,32 +177,6 @@ FIXED_PROFILES = {
             "desc": "Dim low-brightness comfort mode. M32UC 5000K DDC is unreliable, so this uses 6500K.",
         },
     },
-    "samsung": {
-        "Samsung True Color / 6500K": {
-            "name": "Samsung True Color / 6500K", "mode": "sdr_srgb",
-            "brightness": 90, "contrast": 70, "sharpness": 0,
-            "color": "6500K / D65 True Color",
-            "desc": "Good neutral SDR setup for the Samsung secondary monitor. No HDR/ICC; uses KDE sRGB accuracy and monitor 6500K.",
-        },
-        "Samsung Bright Work": {
-            "name": "Samsung Bright Work", "mode": "sdr_srgb",
-            "brightness": 100, "contrast": 75, "sharpness": 0,
-            "color": "6500K / D65 True Color",
-            "desc": "Bright secondary-screen desktop mode.",
-        },
-        "Samsung Native / Punchy": {
-            "name": "Samsung Native / Punchy", "mode": "sdr_srgb",
-            "brightness": 100, "contrast": 80, "sharpness": 0,
-            "color": "Native / Wide Gamut",
-            "desc": "More vivid secondary-screen look using the monitor's native color preset. Less accurate than 6500K.",
-        },
-        "Samsung Comfortable Dim": {
-            "name": "Samsung Comfortable Dim", "mode": "sdr_srgb",
-            "brightness": 45, "contrast": 60, "sharpness": 0,
-            "color": "6500K / D65 True Color",
-            "desc": "Dimmer secondary-screen mode for evening/low-light work.",
-        },
-    },
 }
 
 
@@ -170,32 +191,74 @@ def check(cmd, label):
     return p.stdout
 
 
+def parse_ddc_detect(text):
+    """Parse ddcutil's brief output without relying on display order."""
+    routes = []
+    pattern = r"^Display\s+(\d+)\s*$\n(.*?)(?=^Display\s+\d+\s*$|\Z)"
+    for match in re.finditer(pattern, text, re.M | re.S):
+        display, block = match.groups()
+        connector_match = re.search(r"^\s*DRM connector:\s*(\S+)", block, re.M)
+        identity_match = re.search(r"^\s*Monitor:\s*(.+?)\s*$", block, re.M)
+        if not connector_match or not identity_match:
+            continue
+        connector = re.sub(r"^card\d+-", "", connector_match.group(1))
+        routes.append({
+            "display": display,
+            "connector": connector,
+            "identity": identity_match.group(1).strip(),
+        })
+    return routes
+
+
+def resolve_monitor_route_from_text(monitor_id, text):
+    mon = MONITORS[monitor_id]
+    matches = []
+    for route in parse_ddc_detect(text):
+        fields = route["identity"].split(":", 2)
+        if len(fields) < 2:
+            continue
+        manufacturer, model = (field.strip().casefold() for field in fields[:2])
+        if manufacturer == mon["manufacturer"].casefold() and model == mon["model"].casefold():
+            matches.append(route)
+    if len(matches) > 1:
+        raise RuntimeError(f"Detected multiple {mon['short']} monitors; refusing ambiguous routing")
+    if len(matches) == 1:
+        route = matches[0]
+        return {"ddc_display": route["display"], "kscreen_output": route["connector"]}
+    raise RuntimeError(f"Could not detect {mon['short']} with ddcutil")
+
+
+def resolve_monitor_route(monitor_id):
+    text = check(["ddcutil", "detect", "--brief"], "ddcutil detect")
+    return resolve_monitor_route_from_text(monitor_id, text)
+
+
 def ddc_get(monitor_id, *codes):
-    d = MONITORS[monitor_id]["ddc_display"]
+    d = resolve_monitor_route(monitor_id)["ddc_display"]
     return check(["ddcutil", "--display", d, "getvcp", *codes], "ddcutil getvcp")
 
 
 def ddc_set(monitor_id, code, value):
-    d = MONITORS[monitor_id]["ddc_display"]
+    d = resolve_monitor_route(monitor_id)["ddc_display"]
     # Both monitors can apply writes while ddcutil's built-in verification is flaky.
     return check(["ddcutil", "--display", d, "--noverify", "setvcp", code, str(value)], f"ddcutil setvcp {code}")
 
 
 def apply_kde_mode(monitor_id, mode):
     mon = MONITORS[monitor_id]
-    out = mon["kscreen_output"]
+    out = resolve_monitor_route(monitor_id)["kscreen_output"]
     if mode == "ddc_only":
         return ""
-    if monitor_id == "gigabyte" and mode == "hdr":
+    if mon["supports_kde_hdr"] and mode == "hdr":
         return check([
             "kscreen-doctor",
             f"output.{out}.iccprofile.", f"output.{out}.colorProfileSource.EDID",
             f"output.{out}.hdr.enable", f"output.{out}.wcg.enable",
             f"output.{out}.colorPowerTradeoff.preferAccuracy",
-            f"output.{out}.sdrGamut.0", f"output.{out}.sdr-brightness.400",
-            f"output.{out}.maxBrightnessOverride.465",
+            f"output.{out}.sdrGamut.0", f"output.{out}.sdr-brightness.{mon['hdr_sdr_brightness']}",
+            f"output.{out}.maxBrightnessOverride.{mon['hdr_max_brightness']}",
         ], "KDE HDR mode")
-    if monitor_id == "gigabyte" and mode == "sdr_icc":
+    if mon["supports_icc"] and mode == "sdr_icc":
         if not os.path.exists(OFFICIAL_M32UC_ICM):
             raise RuntimeError(f"Official ICM profile is missing: {OFFICIAL_M32UC_ICM}")
         return check([
@@ -205,7 +268,7 @@ def apply_kde_mode(monitor_id, mode):
             f"output.{out}.colorProfileSource.ICC",
             f"output.{out}.colorPowerTradeoff.preferAccuracy",
         ], "KDE SDR/ICC mode")
-    # Generic SDR/sRGB accuracy. Safe for Samsung; also used for Gigabyte comfort mode.
+    # Generic SDR/sRGB accuracy for either supported monitor.
     return check([
         "kscreen-doctor",
         f"output.{out}.hdr.disable", f"output.{out}.wcg.disable",
@@ -215,22 +278,41 @@ def apply_kde_mode(monitor_id, mode):
 
 
 def allowed_modes(monitor_id):
-    if monitor_id == "gigabyte":
-        return ["hdr", "sdr_icc", "sdr_srgb", "ddc_only"]
-    return ["sdr_srgb", "ddc_only"]
+    mon = MONITORS[monitor_id]
+    modes = []
+    if mon["supports_kde_hdr"]:
+        modes.append("hdr")
+    if mon["supports_icc"]:
+        modes.append("sdr_icc")
+    return modes + ["sdr_srgb", "ddc_only"]
 
 
 def normalize_profile(monitor_id, profile):
     mon = MONITORS[monitor_id]
     p = copy.deepcopy(profile)
+    required = ["mode", "brightness", "contrast", "color"]
+    if mon["supports_sharpness"]:
+        required.append("sharpness")
+    for key in required:
+        if key not in p:
+            raise ValueError(f"Profile for {mon['short']} is missing required value: {key}")
+
+    def bounded_int(key, minimum, maximum):
+        value = p[key]
+        if type(value) is not int:
+            raise ValueError(f"Invalid {key} for {mon['short']}: {value!r}; expected an integer")
+        if not minimum <= value <= maximum:
+            raise ValueError(f"Invalid {key} for {mon['short']}: {value}")
+        return value
+
     p["monitor"] = monitor_id
-    p["brightness"] = int(max(0, min(100, p.get("brightness", 80))))
-    p["contrast"] = int(max(0, min(100, p.get("contrast", 50))))
-    p["sharpness"] = int(max(0, min(10, p.get("sharpness", 5)))) if mon["supports_sharpness"] else 0
-    if p.get("color") not in mon["color_presets"]:
-        p["color"] = next(iter(mon["color_presets"]))
-    if p.get("mode") not in allowed_modes(monitor_id):
-        p["mode"] = allowed_modes(monitor_id)[0]
+    p["brightness"] = bounded_int("brightness", 0, 100)
+    p["contrast"] = bounded_int("contrast", 0, 100)
+    p["sharpness"] = bounded_int("sharpness", 0, 10) if mon["supports_sharpness"] else 0
+    if p["color"] not in mon["color_presets"]:
+        raise ValueError(f"Invalid color preset for {mon['short']}: {p['color']!r}")
+    if p["mode"] not in allowed_modes(monitor_id):
+        raise ValueError(f"Invalid mode for {mon['short']}: {p['mode']!r}")
     p["name"] = str(p.get("name") or "Custom Profile")
     p["desc"] = str(p.get("desc") or "")
     return p
@@ -264,24 +346,56 @@ def parse_current_values(monitor_id, text):
     if not m:
         m = re.search(r"sl=0x([0-9a-fA-F]+)", text)
     if m:
-        vals["color"] = mon["color_readback"].get(m.group(1).lower(), next(iter(mon["color_presets"])))
+        code = m.group(1).lower()
+        if code not in mon["color_readback"]:
+            raise RuntimeError(f"Monitor reported unknown color preset VCP value 0x{code}")
+        vals["color"] = mon["color_readback"][code]
+    required = ["brightness", "contrast", "color"]
+    if mon["supports_sharpness"]:
+        required.append("sharpness")
+    missing = [key for key in required if key not in vals]
+    if missing:
+        raise RuntimeError(f"Monitor snapshot is missing required values: {', '.join(missing)}")
     return vals
+
+
+def parse_kde_mode(text, connector, supports_hdr, supports_icc):
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    block = ""
+    for candidate in re.split(r"(?=^Output:)", text, flags=re.M):
+        header = re.match(r"^Output:\s+\d+\s+(\S+)", candidate)
+        if header and header.group(1) == connector:
+            block = candidate
+            break
+    if not block:
+        raise RuntimeError(f"KDE output {connector} was not found")
+    hdr = re.search(r"\tHDR: ([^\n]+)", block)
+    source = re.search(r"\tColor profile source: ([^\n]+)", block)
+    if supports_hdr:
+        if not hdr:
+            raise RuntimeError(f"KDE output {connector} did not report HDR state")
+        hdr_state = hdr.group(1).strip()
+        if hdr_state not in {"enabled", "disabled"}:
+            raise RuntimeError(f"KDE output {connector} reported unknown HDR state: {hdr_state}")
+        if hdr_state == "enabled":
+            return "hdr"
+    if not source:
+        raise RuntimeError(f"KDE output {connector} did not report color profile source")
+    profile_source = source.group(1).strip()
+    if profile_source == "ICC":
+        if supports_icc:
+            return "sdr_icc"
+        raise RuntimeError(f"KDE output {connector} reported unsupported color profile source: {profile_source}")
+    if profile_source != "sRGB":
+        raise RuntimeError(f"KDE output {connector} reported unknown color profile source: {profile_source}")
+    return "sdr_srgb"
 
 
 def current_kde_mode(monitor_id):
     mon = MONITORS[monitor_id]
     out = check(["kscreen-doctor", "-o"], "kscreen-doctor -o")
-    out = re.sub(r"\x1b\[[0-9;]*m", "", out)
-    marker = f"Output: {'1' if monitor_id == 'gigabyte' else '2'}"
-    block = out.split(marker, 1)[-1]
-    block = block.split("Output:", 1)[0]
-    hdr = re.search(r"\tHDR: ([^\n]+)", block)
-    source = re.search(r"\tColor profile source: ([^\n]+)", block)
-    if mon["supports_kde_hdr"] and hdr and hdr.group(1).strip() == "enabled":
-        return "hdr"
-    if mon["supports_icc"] and source and source.group(1).strip() == "ICC":
-        return "sdr_icc"
-    return "sdr_srgb"
+    connector = resolve_monitor_route(monitor_id)["kscreen_output"]
+    return parse_kde_mode(out, connector, mon["supports_kde_hdr"], mon["supports_icc"])
 
 
 def read_current_profile_snapshot(monitor_id, name="Current monitor state"):
@@ -290,57 +404,98 @@ def read_current_profile_snapshot(monitor_id, name="Current monitor state"):
     return normalize_profile(monitor_id, {
         "name": name,
         "mode": current_kde_mode(monitor_id),
-        "brightness": vals.get("brightness", 80),
-        "contrast": vals.get("contrast", 50),
+        "brightness": vals["brightness"],
+        "contrast": vals["contrast"],
         "sharpness": vals.get("sharpness", 0),
-        "color": vals.get("color", next(iter(MONITORS[monitor_id]["color_presets"]))),
+        "color": vals["color"],
         "desc": "Snapshot captured from current monitor/KDE state.",
     })
+
+
+def _read_json_object(path, label):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Invalid {label}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Invalid {label}: top-level JSON value must be an object")
+    return data
 
 
 def load_custom_profiles():
     if not CUSTOM_FILE.exists():
         return {}
-    try:
-        data = json.loads(CUSTOM_FILE.read_text())
-        if not isinstance(data, dict):
-            return {}
-        out = {}
-        for mon_id in MONITORS:
-            out[mon_id] = {}
-            src = data.get(mon_id, {}) if isinstance(data.get(mon_id, {}), dict) else {}
-            for name, prof in src.items():
-                if isinstance(prof, dict):
-                    out[mon_id][name] = normalize_profile(mon_id, prof)
-        return out
-    except Exception:
+    data = _read_json_object(CUSTOM_FILE, "custom profile configuration")
+    out = {}
+    for mon_id in MONITORS:
+        out[mon_id] = {}
+        src = data.get(mon_id, {})
+        if not isinstance(src, dict):
+            raise RuntimeError(f"Invalid custom profile configuration: {mon_id} section must be an object")
+        for name, prof in src.items():
+            if not isinstance(prof, dict):
+                raise RuntimeError(f"Invalid custom profile configuration: {mon_id}/{name} must be an object")
+            try:
+                out[mon_id][name] = normalize_profile(mon_id, prof)
+            except ValueError as exc:
+                raise RuntimeError(f"Invalid custom profile configuration for {mon_id}/{name}: {exc}") from exc
+    return out
+
+
+def _load_raw_json_dict(path, label):
+    if not path.exists():
         return {}
+    return _read_json_object(path, label)
+
+
+def _write_json_atomic(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent, text=True)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def save_custom_profiles(profiles):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if CUSTOM_FILE.exists():
+        load_custom_profiles()
     clean = {mon: {name: normalize_profile(mon, prof) for name, prof in profiles.get(mon, {}).items()} for mon in MONITORS}
-    CUSTOM_FILE.write_text(json.dumps(clean, indent=2, sort_keys=True) + "\n")
+    preserved = _load_raw_json_dict(CUSTOM_FILE, "custom profile configuration")
+    preserved.update(clean)
+    _write_json_atomic(CUSTOM_FILE, preserved)
 
 
 def builtin_default_profiles():
     return {
-        "gigabyte": normalize_profile("gigabyte", FIXED_PROFILES["gigabyte"]["Official ICM / True Color SDR"]),
-        "samsung": normalize_profile("samsung", FIXED_PROFILES["samsung"]["Samsung True Color / 6500K"]),
+        "lg": normalize_profile("lg", FIXED_PROFILES["lg"]["LG Current HDR / Warm"]),
+        "gigabyte": normalize_profile("gigabyte", FIXED_PROFILES["gigabyte"]["Gigabyte Current SDR / Punchy"]),
     }
 
 
 def load_default_profiles():
-    defaults = builtin_default_profiles()
-    if DEFAULT_FILE.exists():
+    if not DEFAULT_FILE.exists():
+        return builtin_default_profiles()
+    data = _read_json_object(DEFAULT_FILE, "default profile configuration")
+    defaults = {}
+    for mon_id in MONITORS:
+        profile = data.get(mon_id)
+        if not isinstance(profile, dict):
+            raise RuntimeError(f"Invalid default profile configuration: missing or invalid {mon_id} section")
         try:
-            data = json.loads(DEFAULT_FILE.read_text())
-            if isinstance(data, dict):
-                for mon_id in MONITORS:
-                    if isinstance(data.get(mon_id), dict):
-                        defaults[mon_id] = normalize_profile(mon_id, data[mon_id])
-        except Exception:
-            pass
+            defaults[mon_id] = normalize_profile(mon_id, profile)
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid default profile configuration for {mon_id}: {exc}") from exc
     return defaults
 
 
@@ -348,7 +503,9 @@ def save_default_profile(monitor_id, profile):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     defaults = load_default_profiles()
     defaults[monitor_id] = normalize_profile(monitor_id, profile)
-    DEFAULT_FILE.write_text(json.dumps(defaults, indent=2, sort_keys=True) + "\n")
+    preserved = _load_raw_json_dict(DEFAULT_FILE, "default profile configuration")
+    preserved.update(defaults)
+    _write_json_atomic(DEFAULT_FILE, preserved)
     return defaults[monitor_id]
 
 
@@ -605,13 +762,14 @@ class MainWindow(QMainWindow):
 def cli_main(argv):
     parser = argparse.ArgumentParser(description="Segam OSD Profiler controller")
     parser.add_argument("--monitor", choices=MONITORS.keys(), default="gigabyte")
-    parser.add_argument("--apply-fixed", help="Apply a fixed profile and exit")
-    parser.add_argument("--apply-custom", help="Apply a custom profile and exit")
-    parser.add_argument("--current", action="store_true", help="Print current profile snapshot and exit")
-    parser.add_argument("--defaults", action="store_true", help="Print saved login defaults and exit")
-    parser.add_argument("--apply-defaults", action="store_true", help="Apply saved login defaults for all monitors and exit")
-    parser.add_argument("--list-fixed", action="store_true", help="List fixed profiles for selected monitor")
-    parser.add_argument("--list-profiles-json", action="store_true", help="List all fixed/custom/default profiles as JSON")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--apply-fixed", help="Apply a fixed profile and exit")
+    action.add_argument("--apply-custom", help="Apply a custom profile and exit")
+    action.add_argument("--current", action="store_true", help="Print current profile snapshot and exit")
+    action.add_argument("--defaults", action="store_true", help="Print saved login defaults and exit")
+    action.add_argument("--apply-defaults", action="store_true", help="Apply saved login defaults for all monitors and exit")
+    action.add_argument("--list-fixed", action="store_true", help="List fixed profiles for selected monitor")
+    action.add_argument("--list-profiles-json", action="store_true", help="List all fixed/custom/default profiles as JSON")
     args = parser.parse_args(argv)
     if args.list_fixed:
         print("\n".join(FIXED_PROFILES[args.monitor]))
